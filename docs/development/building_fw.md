@@ -37,8 +37,34 @@ Try sending `help` to get a list of available console commands.
 
 ## Loading firmware via Bluetooth
 
-If you don't have a firmware development kit, you may bundle a `.pbz` file for sideloading 
-onto your sealed watch:
+If you don't have a firmware development kit, you may bundle a `.pbz` file for sideloading
+onto your sealed watch.
+
+### Slot selection (obelix / getafix)
+
+Boards that use the SF32LB52 SoC (Pebble Time 2, Pebble Round 2) have two firmware slots.
+The watch boots from one slot and OTA updates are written to the other.
+The bundle must target the **inactive** slot or the Pebble app will reject it with
+"Failed to parse manifest."
+
+| Watch state | Build with |
+|---|---|
+| Running slot 0 (factory default / odd update count) | `--slot 1` |
+| Running slot 1 (even update count) | `--slot 0` |
+
+Configure with the correct slot before building:
+
+```shell
+./pbl configure --board <BOARD> --slot 1   # for a factory-fresh watch
+./pbl build
+```
+
+The active slot flips on every successful update, so alternate `--slot 0` and `--slot 1`
+on subsequent sideloads.
+
+Boards without dual-slot support (asterix) ignore `--slot`.
+
+### Bundling and installing
 
 ```shell
 ./waf bundle
