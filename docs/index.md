@@ -84,6 +84,7 @@ Learn more about PebbleOS: podcasts, developer documents and more!
 :hidden:
 :caption: 🛠️ Development
 development/getting_started.md
+development/container.md
 development/options.md
 development/building_fw.md
 development/qemu.md
