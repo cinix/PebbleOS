@@ -99,14 +99,17 @@ static bool prv_calendar_reminder_filter(SerializedTimelineItemHeader *hdr, void
 
 static bool prv_should_ignore_because_calendar_reminder(const ANCSAttribute *app_id,
                                                         time_t timestamp,
-                                                        const ANCSAttribute *title) {
+                                                        const ANCSAttribute *title,
+                                                        ANCSProperty properties) {
   if (!pstring_equal_cstring(&app_id->pstr, IOS_CALENDAR_APP_ID)) {
     return false;
   }
 
   // If reminder database is empty, we can't have any calendar reminders
   if (reminder_db_is_empty()) {
-    return false;
+    // Pre-existing calendar notifications for past events should still be dropped even
+    // when the db is empty — the user already dealt with the event while disconnected.
+    return (properties & ANCSProperty_PreExisting);
   }
 
   // copy out calendar event title to a char buffer
@@ -122,7 +125,10 @@ static bool prv_should_ignore_because_calendar_reminder(const ANCSAttribute *app
     return true;
   }
 
-  return false;
+  // No matching pin exists. For a real-time notification this means the timeline sync hasn't
+  // run yet — deliver it. For a pre-existing notification the event already passed and the
+  // pin was dismissed; suppress to avoid a phantom past-event alert.
+  return (properties & ANCSProperty_PreExisting);
 }
 
 static bool prv_reminder_filter(SerializedTimelineItemHeader *hdr, void *context) {
@@ -207,30 +213,13 @@ static bool prv_should_ignore_because_apple_mail_dot_app_bug(const ANCSAttribute
   return false;
 }
 
-static bool prv_should_ignore_because_stale(time_t timestamp) {
-  static const time_t MAXIMUM_NOTIFY_TIME = 2 * 60 * 60; // 2 hours
-  static const time_t INVALID_TIME = ~0;
-
-  const time_t now = rtc_get_time();
-  // workaround for PBL-8400 (ignore notifications older than 2 hours)
-  // PBL-9066: Increased to 20 minutes due to Mail.app only fetching emails every 15 minutes
-  // PBL-9251: Increased to 2 hours. People have Fetch set to hourly.
-  // PBL-12726: Added a check to see if the timstamp is coming from a location based reminder
-  // This work-around is causing more trouble than the problem it was solving...
-  if (timestamp < (now - MAXIMUM_NOTIFY_TIME) && timestamp != INVALID_TIME) {
-    PBL_LOG_DBG("Not presenting stale notif (ts=%ld)", timestamp);
-    return true;
-  }
-
-  return false;
-}
-
 static bool prv_should_ignore_because_muted(const iOSNotifPrefs *app_notif_prefs) {
   return ancs_filtering_is_muted(app_notif_prefs);
 }
 
 static bool prv_should_ignore_notification(uint32_t uid,
                                            time_t timestamp,
+                                           ANCSProperty properties,
                                            ANCSAttribute **notif_attributes,
                                            iOSNotifPrefs *app_notif_prefs) {
   const ANCSAttribute *app_id = notif_attributes[FetchedNotifAttributeIndexAppID];
@@ -267,7 +256,7 @@ static bool prv_should_ignore_notification(uint32_t uid,
   // apps and location-based reminder are handled as regular notifications.
 
   // filter out extraneous calendar messages
-  if (prv_should_ignore_because_calendar_reminder(app_id, timestamp, title)) {
+  if (prv_should_ignore_because_calendar_reminder(app_id, timestamp, title, properties)) {
     PBL_LOG_DBG("Ignoring ANCS calendar notification because reminders are set");
     return true;
   }
@@ -277,11 +266,6 @@ static bool prv_should_ignore_notification(uint32_t uid,
                                               negative_action)) {
     PBL_LOG_DBG("Ignoring ANCS reminders notification because existing "
             "time-based reminder was found in db");
-    return true;
-  }
-
-  // filter out super-old notifications
-  if (prv_should_ignore_because_stale(timestamp)) {
     return true;
   }
 
@@ -315,7 +299,7 @@ void ancs_notifications_handle_message(uint32_t uid,
 
   const time_t timestamp = prv_get_timestamp_from_ancs_date(date, app_id);
 
-  if (prv_should_ignore_notification(uid, timestamp, notif_attributes, app_notif_prefs)) {
+  if (prv_should_ignore_notification(uid, timestamp, properties, notif_attributes, app_notif_prefs)) {
     goto cleanup;
   }
 
