@@ -68,7 +68,7 @@ static void prv_op_timeout_kick(void);
 // Bounds the notification queue so a post-reconnect ANCS burst from many
 // chatty apps cannot grow it without limit. Action ops are not capped — they
 // are user-initiated and rare.
-#define ANCS_NOTIF_QUEUE_MAX_DEPTH 16
+#define ANCS_NOTIF_QUEUE_MAX_DEPTH 32
 
 // Bound the wait for a Control Point response so a lost reply can't wedge the
 // in-flight queue head forever (which blocks every later notification).
@@ -119,6 +119,10 @@ typedef struct ANCSClient {
   uint8_t alive_checks_without_ns;
   // Consecutive non-Idle alive checks; forces recovery at the threshold.
   uint8_t consecutive_busy_alive_checks;
+  // Pre-existing notifications received since last ANCS (re)connect.
+  uint16_t preexisting_burst_count;
+  // Cached count of nodes in queue; avoids O(n) list_count() on every push.
+  uint8_t queue_depth;
 } ANCSClient;
 
 static ANCSClient *s_ancs_client;
@@ -202,6 +206,7 @@ static void prv_notif_queue_reset(void) {
     kernel_free(cur);
   }
   s_ancs_client->queue = NULL;
+  s_ancs_client->queue_depth = 0;
 }
 
 static void prv_notif_queue_push_common(NotificationQueueNode *node) {
@@ -211,6 +216,8 @@ static void prv_notif_queue_push_common(NotificationQueueNode *node) {
     kernel_free(node);
     return;
   }
+
+  s_ancs_client->queue_depth++;
 
   if (s_ancs_client->state == ANCSClientStateIdle) {
     s_ancs_client->queue = (NotificationQueueNode *)list_prepend((ListNode *)s_ancs_client->queue,
@@ -238,10 +245,33 @@ static void prv_notif_queue_push_action(uint32_t uid, ActionId action_id) {
 }
 
 // Evict the oldest pending attribute request to make room for a newer one.
-// Never the in-flight head or a user action. Returns true if one was freed.
-static bool prv_evict_oldest_attr_request(void) {
+// Never the in-flight head or a user action. Pre-existing notifications are
+// evicted before real-time ones so a reconnect burst can't starve new alerts.
+// Returns true if one was freed.
+static bool prv_evict_oldest_attr_request(ANCSProperty incoming_properties) {
   const NotificationQueueNode *in_flight =
       (s_ancs_client->state != ANCSClientStateIdle) ? s_ancs_client->queue : NULL;
+
+  // First pass: if the incoming notification is real-time, prefer evicting the
+  // oldest pre-existing entry so the live alert is never lost to a replay burst.
+  if (!(incoming_properties & ANCSProperty_PreExisting)) {
+    NotificationQueueNode *node = s_ancs_client->queue;
+    while (node) {
+      NotificationQueueNode *next = (NotificationQueueNode *)list_get_next((ListNode *)node);
+      if (node != in_flight && node->op == NotificationQueueOpGetAttributes &&
+          (node->properties & ANCSProperty_PreExisting)) {
+        PBL_LOG_WRN("ANCS queue full, evicting pre-existing notif to make room (uid=%"PRIu32")",
+                    node->uid);
+        list_remove((ListNode *)node, (ListNode **)&s_ancs_client->queue, NULL);
+        kernel_free(node);
+        s_ancs_client->queue_depth--;
+        return true;
+      }
+      node = next;
+    }
+  }
+
+  // Second pass: evict the oldest pending entry of any kind.
   NotificationQueueNode *node = s_ancs_client->queue;
   while (node) {
     NotificationQueueNode *next = (NotificationQueueNode *)list_get_next((ListNode *)node);
@@ -249,6 +279,7 @@ static bool prv_evict_oldest_attr_request(void) {
       PBL_LOG_WRN("ANCS queue full, evicting oldest notif (uid=%"PRIu32")", node->uid);
       list_remove((ListNode *)node, (ListNode **)&s_ancs_client->queue, NULL);
       kernel_free(node);
+      s_ancs_client->queue_depth--;
       return true;
     }
     node = next;
@@ -257,9 +288,9 @@ static bool prv_evict_oldest_attr_request(void) {
 }
 
 static void prv_notif_queue_push_attr_request(uint32_t uid, ANCSProperty properties) {
-  if (list_count((ListNode *)s_ancs_client->queue) >= ANCS_NOTIF_QUEUE_MAX_DEPTH) {
+  if (s_ancs_client->queue_depth >= ANCS_NOTIF_QUEUE_MAX_DEPTH) {
     // Evict a stale entry rather than drop the fresh one.
-    if (!prv_evict_oldest_attr_request()) {
+    if (!prv_evict_oldest_attr_request(properties)) {
       PBL_LOG_WRN("ANCS queue full, dropping notif (uid=%"PRIu32")", uid);
       return;
     }
@@ -286,6 +317,7 @@ static void prv_notif_queue_pop(void) {
                 (ListNode **)&s_ancs_client->queue,
                 NULL);
     kernel_free(temp);
+    s_ancs_client->queue_depth--;
   }
 }
 
@@ -305,7 +337,7 @@ static void prv_notif_queue_next(void) {
 
 #if UNITTEST
 T_STATIC uint32_t prv_get_queue_depth(void) {
-  return list_count((ListNode *)s_ancs_client->queue);
+  return s_ancs_client->queue_depth;
 }
 
 T_STATIC bool prv_queue_contains_uid(uint32_t uid) {
@@ -590,31 +622,6 @@ T_STATIC void prv_is_ancs_alive_launcher_task_cb(void *data) {
 
 static void prv_is_ancs_alive_cb(void *data) {
   launcher_task_add_callback(prv_is_ancs_alive_launcher_task_cb, data);
-}
-
-// -----------------------------------------------------------------------------
-//! With iOS 8.2 the pre-existing flag seems to be broken. Don't allow notifications for a bit after
-//! reconnection so that all the "real" pre-existing notification don't come through again.
-static RegularTimerInfo s_notification_connection_delay_timer;
-static bool s_just_connected = false;
-
-static void prv_set_no_longer_just_connected(void *data) {
-  s_just_connected = false;
-  regular_timer_remove_callback(&s_notification_connection_delay_timer);
-}
-
-static void prv_start_temp_notification_connection_delay_timer(void) {
-  if (regular_timer_is_scheduled(&s_notification_connection_delay_timer)) {
-    regular_timer_remove_callback(&s_notification_connection_delay_timer);
-  }
-  s_just_connected = true;
-
-  const int post_connection_notification_ignore_seconds = 10;
-  s_notification_connection_delay_timer = (const RegularTimerInfo) {
-    .cb = prv_set_no_longer_just_connected,
-  };
-  regular_timer_add_multisecond_callback(&s_notification_connection_delay_timer,
-                                         post_connection_notification_ignore_seconds);
 }
 
 // -----------------------------------------------------------------------------
@@ -962,8 +969,8 @@ void ancs_handle_subscribe(BLECharacteristic subscribed_characteristic,
     PBL_LOG_INFO("ANCS subscribed: %u", characteristic_id);
 
     if (characteristic_id == ANCSCharacteristicData) {
+      s_ancs_client->preexisting_burst_count = 0;
       prv_ancs_is_alive_start_tracking();
-      prv_start_temp_notification_connection_delay_timer();
     }
   } else {
     PBL_LOG_ERR("Failed to subscribe charx: %u (error=%u)", characteristic_id, error);
@@ -1066,25 +1073,35 @@ static void prv_handle_ns_notification(uint32_t length, const uint8_t *notificat
     properties |= ANCSProperty_MultiMedia;
   }
 
+  if (nsnotification->event_flags & EventFlagPreExisting) {
+    properties |= ANCSProperty_PreExisting;
+  }
+
   if (s_ancs_client->version >= ANCSVersion_iOS9OrNewer) {
     properties |= ANCSProperty_iOS9;
+  }
+
+  // Any non-pre-existing NS event (Added, Modified, or Removed) marks the end of the
+  // pre-existing replay burst. Reset and log here so the burst summary fires regardless
+  // of which event type ends it.
+  if (!(nsnotification->event_flags & EventFlagPreExisting) &&
+      s_ancs_client->preexisting_burst_count > 0) {
+    PBL_LOG_DBG("Pre-existing burst complete: %u notification(s) replayed",
+                s_ancs_client->preexisting_burst_count);
+    s_ancs_client->preexisting_burst_count = 0;
   }
 
   // Handle the EventID
   switch (nsnotification->event_id) {
     case EventIDNotificationAdded:
-      // In iOS 8.2 several apps (especially mail.app) seem to be setting the pre-existing flag
-      // when they shouldn't. This appeared to be fixed in iOS 9 beta 1.
-      // By skipping the pre-existing check we will re-recieve all the notifications
-      // we got in the past 2 hours. To get past this ignore notifications for the first couple
-      // seconds after connecting
-      if (s_just_connected && (nsnotification->event_flags & EventFlagPreExisting)) {
-        PBL_LOG_DBG("Ignoring notification because we just connected and PreExisting");
+      if (nsnotification->event_flags & EventFlagPreExisting) {
+        s_ancs_client->preexisting_burst_count++;
+        PBL_LOG_DBG("Added pre-existing ANCS notification (#%u)",
+                    s_ancs_client->preexisting_burst_count);
       } else {
         PBL_LOG_DBG("Added ANCS notification!");
-        prv_notif_queue_push_attr_request(nsnotification->uid, properties);
       }
-
+      prv_notif_queue_push_attr_request(nsnotification->uid, properties);
       break;
     case EventIDNotificationModified:
       PBL_LOG_DBG("Modified ANCS notification!");

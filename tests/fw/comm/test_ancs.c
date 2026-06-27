@@ -668,19 +668,19 @@ void test_ancs__queue_full_evicts_oldest(void) {
   prv_send_unanswered_notification(0xD0000002);
   cl_assert_equal_i(prv_get_state(), ANCSClientStateRequestedNotification);
 
-  // Fill the queue (1 head + 15 pending == ANCS_NOTIF_QUEUE_MAX_DEPTH).
+  // Fill the queue (1 head + 31 pending == ANCS_NOTIF_QUEUE_MAX_DEPTH).
   const uint32_t first_pending = 0xC0000000;
-  for (uint32_t i = 0; i < 15; i++) {
+  for (uint32_t i = 0; i < 31; i++) {
     prv_send_unanswered_notification(first_pending + i);
   }
-  cl_assert_equal_i(prv_get_queue_depth(), 16);
+  cl_assert_equal_i(prv_get_queue_depth(), 32);
   cl_assert(prv_queue_contains_uid(first_pending));
 
   // One more while full: oldest evicted, newest kept, head safe.
   const uint32_t newest = 0xB0000000;
   prv_send_unanswered_notification(newest);
 
-  cl_assert_equal_i(prv_get_queue_depth(), 16);
+  cl_assert_equal_i(prv_get_queue_depth(), 32);
   cl_assert(prv_queue_contains_uid(newest));
   cl_assert(!prv_queue_contains_uid(first_pending));
   cl_assert(prv_queue_contains_uid(0xD0000002));
@@ -702,6 +702,27 @@ void test_ancs__alive_check_escalates_when_wedged(void) {
   prv_is_ancs_alive_launcher_task_cb(NULL);
   cl_assert_equal_i(prv_get_state(), ANCSClientStateIdle);
   cl_assert_equal_i(prv_get_queue_depth(), 0);
+}
+
+// EventFlagPreExisting notifications must be delivered. Previously they were
+// silently dropped during a 10-second post-connect window (iOS 8.2 workaround).
+void test_ancs__preexisting_notifications_are_accepted(void) {
+  prv_send_notification_with_event_flags((uint8_t *)&s_complete_dict, EventFlagPreExisting);
+  cl_assert_equal_i(fake_kernel_services_notifications_ancs_notifications_count(), 1);
+}
+
+// iOS replays all NC notifications as PreExisting on reconnect. Verify a burst
+// of them all comes through; previously the entire burst was dropped.
+void test_ancs__preexisting_reconnect_burst_all_delivered(void) {
+  const uint8_t *dicts[] = {
+    (uint8_t *)&s_complete_dict,
+    (uint8_t *)&s_message_dict,
+    (uint8_t *)&s_message_size_attr_dict,
+  };
+  for (int i = 0; i < 3; i++) {
+    prv_send_notification_with_event_flags(dicts[i], EventFlagPreExisting);
+  }
+  cl_assert_equal_i(fake_kernel_services_notifications_ancs_notifications_count(), 3);
 }
 
 // No Longer Supported
